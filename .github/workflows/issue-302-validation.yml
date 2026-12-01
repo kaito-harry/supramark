@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: supramark-npm-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   pack:
