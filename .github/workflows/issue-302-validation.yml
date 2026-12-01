@@ -1,0 +1,138 @@
+name: Issue 302 Native Package Validation
+
+on:
+  push:
+    branches:
+      - 'kaito/issue-302-validation'
+
+env:
+  SUPRAMARK_NPM_RC: '3'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supramark-npm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    name: Build and pack npm packages
+    runs-on: macos-15
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Verify main release tag
+        if: false
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          version="$(node -p 'require("./package.json").version')"
+          release_tag="npm/v$version"
+          if [[ "$GITHUB_REF_NAME" != "$release_tag" ]]; then
+            candidate="${GITHUB_REF_NAME#"$release_tag"-rc.}"
+            [[ "$GITHUB_REF_NAME" == "$release_tag-rc.$candidate" && "$candidate" =~ ^[1-9][0-9]*$ ]]
+            echo "SUPRAMARK_NPM_RC=$candidate" >> "$GITHUB_ENV"
+          fi
+
+      - name: Prepare native and Wasm toolchains
+        run: |
+          brew install bison flex
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin wasm32-unknown-unknown
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - uses: mymindstorm/setup-emsdk@v13
+        with:
+          version: latest
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build the npm package inputs
+        run: |
+          bun run native:macos:build
+          bash crates/graphviz-anywhere/scripts/build-wasm.sh
+          bun run --cwd crates/graphviz-anywhere/packages/web build
+          bun run build:wasm
+
+      - name: Pack and verify the release
+        run: |
+          bun scripts/npm-release.ts pack "${RUNNER_TEMP}/supramark-npm"
+          bun scripts/npm-release.ts verify "${RUNNER_TEMP}/supramark-npm"
+
+      - name: Render native SVG from packed libraries
+        run: |
+          python3 - <<'PY'
+          import ctypes
+          import glob
+          import os
+          import pathlib
+          import subprocess
+          import tarfile
+          import tempfile
+
+          samples = [
+              ("d2", b"a -> b"),
+              ("mermaid", b"flowchart TD\nA-->B"),
+              ("plantuml", b"@startuml\nAlice -> Bob: hi\n@enduml"),
+          ]
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "supramark-npm"
+          with tempfile.TemporaryDirectory() as directory:
+              for engine, source in samples:
+                  matches = list(root.glob(f"goaskaway-supramark-{engine}-native-rn-*.tgz"))
+                  if len(matches) != 1:
+                      raise RuntimeError(f"Expected one {engine} package: {matches}")
+                  library_name = f"libsupramark_{engine}_native.dylib"
+                  member_name = f"package/macos/Frameworks/lib/{library_name}"
+                  with tarfile.open(matches[0], "r:gz") as archive:
+                      stream = archive.extractfile(member_name)
+                      if stream is None:
+                          raise RuntimeError(f"{member_name} is missing")
+                      library_path = pathlib.Path(directory) / library_name
+                      library_path.write_bytes(stream.read())
+                  architectures = subprocess.check_output(["lipo", "-archs", str(library_path)], text=True)
+                  if not {"arm64", "x86_64"}.issubset(architectures.split()):
+                      raise RuntimeError(f"{library_name} is missing an architecture: {architectures}")
+                  library = ctypes.CDLL(str(library_path))
+                  render = getattr(library, f"supramark_{engine}_render")
+                  render.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
+                  render.restype = ctypes.c_int
+                  free = getattr(library, f"supramark_{engine}_free")
+                  free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                  output = ctypes.c_void_p()
+                  size = ctypes.c_size_t()
+                  status = render(source, len(source), ctypes.byref(output), ctypes.byref(size))
+                  if status != 0:
+                      raise RuntimeError(f"{engine} returned {status}")
+                  try:
+                      svg = ctypes.string_at(output, size.value)
+                      if b"<svg" not in svg:
+                          raise RuntimeError(f"{engine} did not return SVG")
+                      print(f"{engine}: rendered {len(svg)} bytes from packed dylib")
+                  finally:
+                      free(output, size)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supramark-npm
+          path: ${{ runner.temp }}/supramark-npm
+          if-no-files-found: error
+
